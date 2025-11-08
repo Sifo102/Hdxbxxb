@@ -1,187 +1,82 @@
-name: Create-VPS
-
+name: RDP
 on:
   workflow_dispatch:
-
 jobs:
-  create-vps:
-    runs-on: ubuntu-latest
+  secure-rdp:
+    runs-on: windows-latest
     timeout-minutes: 3600
     steps:
-
-      - name: Install required packages
+      - name: Configure Core RDP Settings
         run: |
-          sudo apt-get update -y
-          sudo apt-get install -y jq at curl
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 0 -Force
+          netsh advfirewall firewall delete rule name="RDP-Tailscale"
+          netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389
+          Restart-Service -Name TermService -Force
 
-      - name: Prepare variables
-        env:
-          DO_TOKEN: ${{ secrets.DIGITALOCEAN_TOKEN }}
+      - name: Create RDP User with Static Password
         run: |
-          if [ -z "$DO_TOKEN" ]; then
-            echo "ERROR: DIGITALOCEAN_TOKEN secret is not set."
-            exit 1
-          fi
+          $password = "admin@123"
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
 
-          # إعدادات القالب - يمكن تغييرها حسب رغبتك
-          echo "VPS_REGION=nyc3" >> $GITHUB_ENV
-          echo "VPS_SIZE=s-1vcpu-1gb" >> $GITHUB_ENV
-          echo "VPS_IMAGE=ubuntu-24-04-x64" >> $GITHUB_ENV
-          echo "VPS_NAME=gh-vps-${GITHUB_RUN_ID}" >> $GITHUB_ENV
+          if (-not (Get-LocalUser -Name "TOOLBOXLAP" -ErrorAction SilentlyContinue)) {
+              New-LocalUser -Name "TOOLBOXLAP" -Password $securePass -AccountNeverExpires
+          }
 
-          # القيم المطلوبة من طلبك:
-          echo "VPS_USER=sifoinfo" >> $GITHUB_ENV
-          echo "ROOT_PASSWORD=sifodz" >> $GITHUB_ENV
-          # نستخدم نفس كلمة السر للمستخدم الجديد (يمكن تغييرها لاحقًا)
-          echo "USER_PASSWORD=sifodz" >> $GITHUB_ENV
+          Add-LocalGroupMember -Group "Administrators" -Member "TOOLBOXLAP"
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "TOOLBOXLAP"
 
-      - name: Build cloud-init (user_data) to create user, enable password SSH and schedule deletion after 48 hours
-        env:
-          DO_TOKEN: ${{ secrets.DIGITALOCEAN_TOKEN }}
-          VPS_USER: ${{ env.VPS_USER }}
-          ROOT_PASSWORD: ${{ env.ROOT_PASSWORD }}
-          USER_PASSWORD: ${{ env.USER_PASSWORD }}
+          echo "RDP_CREDS=User: TOOLBOXLAP | Password: $password" >> $env:GITHUB_ENV
+
+          if (-not (Get-LocalUser -Name "TOOLBOXLAP")) {
+              Write-Error "User creation failed"
+              exit 1
+          }
+
+      - name: Install Tailscale
         run: |
-          set -e
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
 
-          cat > user_data.txt <<'CLOUD'
-#cloud-config
-password: "REPLACE_ROOT_PASSWORD"
-chpasswd:
-  list: |
-    root:REPLACE_ROOT_PASSWORD
-  expire: False
-ssh_pwauth: True
-users:
-  - name: REPLACE_VPS_USER
-    gecos: "GitHub Runner User"
-    primary_group: root
-    groups: [sudo]
-    lock_passwd: false
-    passwd: REPLACE_USER_PASSWORD_HASH_PLACEHOLDER
-runcmd:
-  - apt-get update -y || true
-  - apt-get install -y curl at || true
-  - |
-    # جدولة حذف الـ droplet بعد 48 ساعة باستخدام DigitalOcean API
-    DO_TOKEN_INSIDE='REPLACE_DO_TOKEN'
-    DROPLET_ID=$(curl -s http://169.254.169.254/metadata/v1/id || true)
-    if [ -n "$DROPLET_ID" ] && [ -n "$DO_TOKEN_INSIDE" ]; then
-      echo "curl -s -X DELETE -H 'Authorization: Bearer ${DO_TOKEN_INSIDE}' 'https://api.digitalocean.com/v2/droplets/${DROPLET_ID}' >> /var/log/droplet-delete.log 2>&1" | at now + 48 hours
-    fi
-CLOUD
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          Remove-Item $installerPath -Force
 
-          # استبدال القيم البسيطة
-          sed -i "s/REPLACE_ROOT_PASSWORD/${ROOT_PASSWORD}/g" user_data.txt
-          sed -i "s/REPLACE_VPS_USER/${VPS_USER}/g" user_data.txt
-
-          # نولد كلمة مرور مشفرة (hashed) بصيغة compatible مع cloud-init (openssl passwd -6)
-          USER_PASS_HASH=$(openssl passwd -6 "${USER_PASSWORD}")
-          # استبدال placeholder بقيمة الـ hash
-          sed -i "s#REPLACE_USER_PASSWORD_HASH_PLACEHOLDER#${USER_PASS_HASH}#g" user_data.txt
-
-          # استبدال توكن الديجيتال أوشن داخل user_data (تحذير: سيظهر داخل الـ droplet)
-          # نضع التوكن مشفرا بطريقة تمنع كسر JSON - سنستبدل لاحقاً عند بناء الـ payload
-          sed -i "s/REPLACE_DO_TOKEN/${DO_TOKEN}/g" user_data.txt
-
-          echo "user_data.txt prepared."
-          echo "---- user_data preview (first 60 lines) ----"
-          head -n 60 user_data.txt || true
-
-      - name: Create droplet (DigitalOcean)
-        env:
-          DO_TOKEN: ${{ secrets.DIGITALOCEAN_TOKEN }}
-          VPS_NAME: ${{ env.VPS_NAME }}
-          VPS_REGION: ${{ env.VPS_REGION }}
-          VPS_SIZE: ${{ env.VPS_SIZE }}
-          VPS_IMAGE: ${{ env.VPS_IMAGE }}
+      - name: Establish Tailscale Connection
         run: |
-          set -e
-          if [ -z "$DO_TOKEN" ]; then
-            echo "DIGITALOCEAN_TOKEN not set"
-            exit 1
-          fi
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID
+          $tsIP = $null
+          $retries = 0
+          while (-not $tsIP -and $retries -lt 10) {
+              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+              Start-Sleep -Seconds 5
+              $retries++
+          }
+          if (-not $tsIP) {
+              Write-Error "Tailscale IP not assigned. Exiting."
+              exit 1
+          }
+          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
 
-          NAME="${VPS_NAME}"
-          REGION="${VPS_REGION}"
-          SIZE="${VPS_SIZE}"
-          IMAGE="${VPS_IMAGE}"
-
-          # نقرأ user_data (نحتاج لتضمينها في JSON بشكل آمن)
-          USER_DATA=$(python3 - <<PY
-import json,sys
-print(json.dumps(open("user_data.txt","r",encoding="utf-8").read()))
-PY
-)
-
-          PAYLOAD=$(jq -n --arg name "$NAME" \
-                            --arg region "$REGION" \
-                            --arg size "$SIZE" \
-                            --arg image "$IMAGE" \
-                            --arg user_data "$USER_DATA" \
-                            '{"name":$name,"region":$region,"size":$size,"image":$image,"user_data":$user_data,"tags":["github-vps"]}')
-
-          echo "Creating droplet..."
-          RESP=$(curl -s -X POST "https://api.digitalocean.com/v2/droplets" \
-            -H "Content-Type: application/json" \
-            -H "Authorization: Bearer $DO_TOKEN" \
-            -d "$PAYLOAD")
-
-          DROPLET_ID=$(echo "$RESP" | jq -r .droplet.id // empty)
-          if [ -z "$DROPLET_ID" ]; then
-            echo "Create droplet failed. Response:"
-            echo "$RESP"
-            exit 1
-          fi
-
-          echo "DROPLET_ID=$DROPLET_ID" >> $GITHUB_ENV
-          echo "$RESP" > create_response.json
-          echo "Droplet created with ID: $DROPLET_ID"
-
-      - name: Wait for droplet active and get public IP
-        env:
-          DO_TOKEN: ${{ secrets.DIGITALOCEAN_TOKEN }}
+      - name: Verify RDP Accessibility
         run: |
-          set -e
-          DROPLET_ID=${{ env.DROPLET_ID }}
-          if [ -z "$DROPLET_ID" ]; then
-            echo "Missing DROPLET_ID"
-            exit 1
-          fi
+          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
+          if (-not $testResult.TcpTestSucceeded) {
+              Write-Error "TCP connection to RDP port 3389 failed"
+              exit 1
+          }
+          Write-Host "TCP connectivity successful!"
 
-          for i in {1..30}; do
-            INFO=$(curl -s -X GET "https://api.digitalocean.com/v2/droplets/${DROPLET_ID}" -H "Authorization: Bearer $DO_TOKEN")
-            STATUS=$(echo "$INFO" | jq -r .droplet.status // empty)
-            IP=$(echo "$INFO" | jq -r '.droplet.networks.v4[] | select(.type=="public") | .ip_address' 2>/dev/null || echo "")
-            echo "Attempt $i: status=$STATUS ip=$IP"
-            if [ "$STATUS" = "active" ] && [ -n "$IP" ]; then
-              echo "DROPLET_IP=$IP" >> $GITHUB_ENV
-              break
-            fi
-            sleep 10
-          done
-
-          if [ -z "${DROPLET_IP:-}" ]; then
-            echo "Failed to obtain droplet IP within timeout."
-            exit 1
-          fi
-
-      - name: Output access info
-        env:
-          VPS_USER: ${{ env.VPS_USER }}
-          ROOT_PASSWORD: ${{ env.ROOT_PASSWORD }}
+      - name: Maintain Connection
         run: |
-          echo "========================="
-          echo "VPS Created!"
-          echo "Address (public IP): ${DROPLET_IP}"
-          echo "Username: ${VPS_USER}"
-          echo "Password: ${ROOT_PASSWORD}"
-          echo "You can SSH: ssh ${VPS_USER}@${DROPLET_IP}  (or ssh root@${DROPLET_IP})"
-          echo ""
-          echo "IMPORTANT: This droplet is scheduled to be deleted automatically after 48 hours (2 days)."
-          echo "If you need to cancel the deletion, SSH into the droplet and remove the scheduled at job (check /var/spool/cron/atjobs or `atq`/`atrm`)."
-          echo "========================="
-          echo "VPS_IP=${DROPLET_IP}" >> $GITHUB_ENV
-          echo "VPS_ID=${DROPLET_ID}" >> $GITHUB_ENV
-          echo "VPS_USER=${VPS_USER}" >> $GITHUB_ENV
-          echo "VPS_PASSWORD=${ROOT_PASSWORD}" >> $GITHUB_ENV
+          Write-Host "`n=== RDP ACCESS ==="
+          Write-Host "Address: $env:TAILSCALE_IP"
+          Write-Host "Username: TOOLBOXLAP"
+          Write-Host "Password: admin@123"
+          Write-Host "==================`n"
+          while ($true) {
+              Write-Host "[$(Get-Date)] RDP Active - Use Ctrl+C in workflow to terminate"
+              Start-Sleep -Seconds 300
+          }
